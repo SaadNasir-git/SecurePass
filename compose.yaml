@@ -1,0 +1,114 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: mongo-rs
+    hostname: mongo-rs
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - ./mongo-keyfile:/tmp/mongo-keyfile:ro
+      - mongo_data:/data/db
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: passwrod
+      MONGO_INITDB_DATABASE: SecurePass
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /etc/mongo
+        cp /tmp/mongo-keyfile /etc/mongo/keyfile
+        chmod 400 /etc/mongo/keyfile
+        chown 999:999 /etc/mongo/keyfile
+        # IMPORTANT: run the image's entrypoint so MONGO_INITDB_ROOT_* actually creates the root user
+        exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /etc/mongo/keyfile --bind_ip_all
+    healthcheck:
+      test: ["CMD", "mongosh", "-u", "admin", "-p", "passwrod", "--authenticationDatabase", "admin", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  mongo-init:
+    image: mongo:7
+    restart: "no"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    entrypoint:
+      - mongosh
+      - --host
+      - mongo-rs
+      - -u
+      - admin
+      - -p
+      - passwrod
+      - --authenticationDatabase
+      - admin
+      - --eval
+      - |
+        // initiate replica set (idempotent)
+        try {
+          rs.status();
+        } catch (e) {
+          rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo-rs:27017' }] });
+        }
+        // wait for PRIMARY election
+        let tries = 0;
+        while (!db.hello().isWritablePrimary && tries < 60) {
+          sleep(1000);
+          tries++;
+        }
+        if (!db.hello().isWritablePrimary) {
+          throw new Error('replica set never elected a PRIMARY');
+        }
+        // create app user (idempotent)
+        try {
+          db.getSiblingDB('SecurePass').createUser({
+            user: 'appuser',
+            pwd: 'password',
+            roles: [{ role: 'readWrite', db: 'SecurePass' }]
+          });
+        } catch (e) {
+          if (!String(e).includes('already exists')) { throw e; }
+        }
+        print('mongo-init OK');
+
+  redis:
+    image: redis
+    restart: always
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend.Dockerfile
+    restart: unless-stopped
+    environment:
+      - RESEND:KEY={resend_key}
+      - MONGO:URI=mongodb://appuser:password@mongo-rs:27017/SecurePass?authSource=SecurePass&replicaSet=rs0
+      - ASPNETCORE_ENVIRONMENT=Production
+      - ConnectionStrings__Redis=redis:6379
+      - ReverseProxy__Clusters__cluster1__Destinations__destination1__Address=http://frontend:4173
+    ports:
+      - "8080:8080"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend.Dockerfile
+    restart: unless-stopped
+
+volumes:
+  mongo_data:
+  redis_data:
